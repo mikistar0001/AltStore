@@ -1,0 +1,287 @@
+
+name: Build Patched AltStore IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode26_fix:
+        description: "Enable Xcode 26.6 corecrypto workaround"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build AltStore IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout classic branch
+        uses: actions/checkout@v4
+        with:
+          ref: classic
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Check Xcode
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          python3 --version
+
+      - name: Initialize submodules
+        run: |
+          git submodule update --init --recursive
+
+      - name: Apply AltSign PR #68
+        working-directory: Dependencies/AltSign
+        run: |
+          git fetch origin pull/68/head:pr-68
+          git switch pr-68
+          git submodule update --init --recursive
+
+      - name: Apply AltStore PR #1929
+        run: |
+          curl -fsSL \
+            https://github.com/altstoreio/AltStore/pull/1929.diff \
+            | git apply
+
+      - name: Add Apple serial header
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path(
+              "Dependencies/AltSign/AltSign/Sources/"
+              "ALTAppleAPI+Authentication.swift"
+          )
+
+          content = path.read_text(encoding="utf-8")
+
+          target = '"X-Apple-Client-App-Name": "Xcode",'
+          replacement = (
+              target + '\n'
+              + '            "X-Apple-I-SRL-NO": "C02000000000",'
+          )
+
+          count = content.count(target)
+
+          if count != 2:
+              raise SystemExit(
+                  f"Expected 2 headers, found {count}"
+              )
+
+          path.write_text(
+              content.replace(target, replacement),
+              encoding="utf-8"
+          )
+
+          print("Apple serial headers inserted.")
+          PY
+
+      - name: Patch DatabaseManager
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path(
+              "AltStoreCore/Model/DatabaseManager.swift"
+          )
+
+          content = path.read_text(encoding="utf-8")
+
+          old = (
+              "guard UserDefaults.shared.requiresAppGroupMigration "
+              "&& Bundle.main.altstoreAppGroup != nil "
+              "else { return completion(.success(())) }"
+          )
+
+          new = (
+              "guard UserDefaults.shared.requiresAppGroupMigration "
+              "&& Bundle.main.altstoreAppGroup != nil "
+              "&& FileManager.default.altstoreSharedDirectory != nil "
+              "else { return completion(.success(())) }"
+          )
+
+          if old not in content:
+              raise SystemExit("DatabaseManager target not found")
+
+          path.write_text(
+              content.replace(old, new, 1),
+              encoding="utf-8"
+          )
+
+          print("DatabaseManager patched.")
+          PY
+
+      - name: Remove duplicate AltSign-Dynamic entries
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("AltStore.xcodeproj/project.pbxproj")
+          lines = path.read_text(
+              encoding="utf-8"
+          ).splitlines(keepends=True)
+
+          targets = (
+              "BF088D352501A821008082D9 /* AltSign-Dynamic */,",
+              "D52DD35D2AAA89A600A7F2B6 /* AltSign-Dynamic */,",
+          )
+
+          result = [
+              line for line in lines
+              if not any(target in line for target in targets)
+          ]
+
+          removed = len(lines) - len(result)
+
+          if removed != 2:
+              raise SystemExit(
+                  f"Expected 2 removals, got {removed}"
+              )
+
+          path.write_text("".join(result), encoding="utf-8")
+          print("Duplicate entries removed.")
+          PY
+
+      - name: Prepare Xcode flags
+        id: flags
+        env:
+          FIX: ${{ inputs.xcode26_fix }}
+        run: |
+          if [ "$FIX" = "true" ]; then
+            echo "flags=WARNINGS_AS_ERRORS=-Werror=pointer-arith" >> "$GITHUB_OUTPUT"
+          else
+            echo "flags=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build AltServer macOS dependencies
+        run: |
+          xcodebuild \
+            -workspace AltStore.xcworkspace \
+            -scheme AltServer \
+            -configuration Release \
+            -derivedDataPath build \
+            MACOSX_DEPLOYMENT_TARGET=13.0 \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY=- \
+            DEVELOPMENT_TEAM= \
+            ENABLE_HARDENED_RUNTIME=NO \
+            ${{ steps.flags.outputs.flags }} \
+            build
+
+      - name: Repack libcurl
+        run: |
+          rm -rf o thin.a
+          mkdir o
+
+          lipo Dependencies/libcurl/libcurl.a \
+            -thin arm64 \
+            -output thin.a
+
+          (
+            cd o
+            ar -x ../thin.a
+            chmod 644 *.o
+          )
+
+          libtool -static \
+            -o Dependencies/libcurl/libcurl.a \
+            o/*.o
+
+          rm -rf o thin.a
+
+      - name: Build iOS AltStore
+        run: |
+          xcodebuild \
+            -workspace AltStore.xcworkspace \
+            -scheme AltStore \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 \
+            CODE_SIGNING_ALLOWED=NO \
+            ${{ steps.flags.outputs.flags }} \
+            build
+
+      - name: Verify build
+        run: |
+          APP="build-ios/Build/Products/Release-iphoneos/AltStore.app"
+
+          test -d "$APP"
+
+          for token in \
+            "X-Apple-Client-App-Name" \
+            "X-Apple-I-SRL-NO" \
+            "MacBookPro17,1" \
+            "CFNetwork/3896"
+          do
+            grep -aq "$token" \
+              "$APP/AltStore" \
+              "$APP/Frameworks/AltStoreCore.framework/AltStoreCore" \
+              || {
+                echo "Missing patch: $token"
+                exit 1
+              }
+          done
+
+          echo "All patch checks passed."
+
+      - name: Package AltStore IPA
+        run: |
+          set -e
+
+          APP="build-ios/Build/Products/Release-iphoneos/AltStore.app"
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleShortVersionString 2.3.4" \
+            "$APP/Info.plist"
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleVersion 76" \
+            "$APP/Info.plist"
+
+          shopt -s nullglob
+
+          for ext in "$APP"/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy \
+              -c "Set :CFBundleShortVersionString 2.3.4" \
+              "$ext/Info.plist"
+
+            /usr/libexec/PlistBuddy \
+              -c "Set :CFBundleVersion 76" \
+              "$ext/Info.plist"
+          done
+
+          for fw in "$APP"/Frameworks/*; do
+            codesign -f -s - "$fw"
+          done
+
+          if [ -d "$APP/PlugIns/AltWidgetExtension.appex" ]; then
+            codesign -f -s - \
+              --entitlements AltWidget/AltWidgetExtension.entitlements \
+              "$APP/PlugIns/AltWidgetExtension.appex"
+          fi
+
+          codesign -f -s - \
+            --entitlements AltStore/AltStore.entitlements \
+            "$APP"
+
+          mkdir -p Payload
+          ditto "$APP" Payload/AltStore.app
+
+          zip -qry AltStore.ipa Payload
+
+          test -s AltStore.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltStore-Patched-IPA
+          path: AltStore.ipa
+          if-no-files-found: error
+          retention-days: 14
